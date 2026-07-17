@@ -1,3 +1,12 @@
+jellyfin-ffmpeg (7.1.4-3.1) unstable; urgency=medium
+
+  * Support -skip_frame nokey in qsv decoders: drop non-key packets before
+    the MFX runtime, mirroring the VideoToolbox (OnlyTheseFrames) and RKMPP
+    keyframe-only decode support. Makes keyframe-sampling consumers
+    (trickplay generation) pay for keyframes only instead of all-frames.
+
+ -- Samuel Attard <samuel.r.attard@gmail.com>  Fri, 17 Jul 2026 14:19:25 -0700
+
 jellyfin-ffmpeg (7.1.4-3) unstable; urgency=medium
 
   * Relax to allow safe filenames in mkv attachments
