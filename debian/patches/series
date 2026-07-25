@@ -94,3 +94,4 @@
 0094-backport-a-fix-from-upstream-for-magicyuv-decoder.patch
 0095-relax-to-allow-safe-filenames-in-mkv-attachments.patch
 0096-support-skip-frame-nokey-in-qsv-decoders.patch
+0097-add-opencl-blackdetect-filter.patch

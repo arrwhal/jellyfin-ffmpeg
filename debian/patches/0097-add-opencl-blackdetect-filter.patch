@@ -1,0 +1,563 @@
+Index: FFmpeg/configure
+===================================================================
+--- FFmpeg.orig/configure
++++ FFmpeg/configure
+@@ -3868,6 +3868,7 @@
+ blackframe_filter_deps="gpl"
+ blend_vulkan_filter_deps="vulkan spirv_compiler"
+ boxblur_filter_deps="gpl"
++blackdetect_opencl_filter_deps="opencl"
+ boxblur_opencl_filter_deps="opencl gpl"
+ bs2b_filter_deps="libbs2b"
+ bwdif_cuda_filter_deps="ffnvcodec"
+Index: FFmpeg/doc/filters.texi
+===================================================================
+--- FFmpeg.orig/doc/filters.texi
++++ FFmpeg/doc/filters.texi
+@@ -26910,6 +26910,32 @@
+ @end example
+ @end itemize
+ 
++@section blackdetect_opencl
++
++Detect video intervals that are (almost) completely black, running the
++per-pixel analysis on the OpenCL device. This is a hardware-frames port of
++the blackdetect filter: options, log output and frame metadata are
++identical, and frames pass through unchanged, so the filter can sit in a
++hardware pipeline (e.g. after @code{hwmap} from a VAAPI or QSV decoder)
++without downloading full frames to system memory.
++
++Supported input surface formats are NV12, P010 and 8-bit planar YUV/gray.
++
++The options are the same as for the blackdetect filter.
++
++@subsection Example
++
++@itemize
++@item
++Detect black intervals in a VAAPI-decoded stream, mapping frames to
++OpenCL zero-copy:
++@example
++ffmpeg -init_hw_device vaapi=va -init_hw_device opencl=ocl@@va -filter_hw_device ocl \
++    -hwaccel vaapi -hwaccel_output_format vaapi -i INPUT \
++    -vf hwmap,blackdetect_opencl=d=2:pix_th=0.10 -f null -
++@end example
++@end itemize
++
+ @section boxblur_opencl
+ 
+ Apply a boxblur algorithm to the input video.
+Index: FFmpeg/libavfilter/Makefile
+===================================================================
+--- FFmpeg.orig/libavfilter/Makefile
++++ FFmpeg/libavfilter/Makefile
+@@ -207,6 +207,8 @@
+ OBJS-$(CONFIG_BILATERAL_CUDA_FILTER)         += vf_bilateral_cuda.o vf_bilateral_cuda.ptx.o
+ OBJS-$(CONFIG_BITPLANENOISE_FILTER)          += vf_bitplanenoise.o
+ OBJS-$(CONFIG_BLACKDETECT_FILTER)            += vf_blackdetect.o
++OBJS-$(CONFIG_BLACKDETECT_OPENCL_FILTER)   += vf_blackdetect_opencl.o opencl.o \
++                                                opencl/blackdetect.o
+ OBJS-$(CONFIG_BLACKFRAME_FILTER)             += vf_blackframe.o
+ OBJS-$(CONFIG_BLEND_FILTER)                  += vf_blend.o framesync.o
+ OBJS-$(CONFIG_BLEND_VULKAN_FILTER)           += vf_blend_vulkan.o framesync.o vulkan.o vulkan_filter.o
+Index: FFmpeg/libavfilter/allfilters.c
+===================================================================
+--- FFmpeg.orig/libavfilter/allfilters.c
++++ FFmpeg/libavfilter/allfilters.c
+@@ -191,6 +191,7 @@
+ extern const AVFilter ff_vf_bilateral_cuda;
+ extern const AVFilter ff_vf_bitplanenoise;
+ extern const AVFilter ff_vf_blackdetect;
++extern const AVFilter ff_vf_blackdetect_opencl;
+ extern const AVFilter ff_vf_blackframe;
+ extern const AVFilter ff_vf_blend;
+ extern const AVFilter ff_vf_blend_vulkan;
+Index: FFmpeg/libavfilter/opencl_source.h
+===================================================================
+--- FFmpeg.orig/libavfilter/opencl_source.h
++++ FFmpeg/libavfilter/opencl_source.h
+@@ -20,6 +20,7 @@
+ #define AVFILTER_OPENCL_SOURCE_H
+ 
+ extern const char *ff_source_avgblur_cl;
++extern const char *ff_source_blackdetect_cl;
+ extern const char *ff_source_bwdif_cl;
+ extern const char *ff_source_colorkey_cl;
+ extern const char *ff_source_colorspace_common_cl;
+Index: FFmpeg/libavfilter/opencl/blackdetect.cl
+===================================================================
+--- /dev/null
++++ FFmpeg/libavfilter/opencl/blackdetect.cl
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++// Counts luma samples at or below the black threshold into a single
++// global counter. One work-item per pixel; each 16x16 work-group reduces
++// its predicates in local memory and issues one atomic add, so the number
++// of global atomics per frame is width*height/256.
++//
++// The threshold is pre-normalized on the host against the STORED sample
++// range of the underlying image (UNORM_INT8 or UNORM_INT16, including a
++// half-step margin), so the float comparison below reproduces the integer
++// comparison `sample <= threshold_int` of the software blackdetect filter
++// exactly.
++
++__kernel void blackdetect(__read_only  image2d_t     src,
++                          __global unsigned int     *counter,
++                          float                      threshold,
++                          int                        width,
++                          int                        height)
++{
++    const sampler_t sampler = (CLK_NORMALIZED_COORDS_FALSE |
++                               CLK_ADDRESS_CLAMP_TO_EDGE   |
++                               CLK_FILTER_NEAREST);
++    __local unsigned int partial[256];
++
++    int x   = get_global_id(0);
++    int y   = get_global_id(1);
++    int lid = get_local_id(1) * get_local_size(0) + get_local_id(0);
++    unsigned int black = 0;
++
++    if (x < width && y < height) {
++        float luma = read_imagef(src, sampler, (int2)(x, y)).x;
++        black = luma <= threshold;
++    }
++    partial[lid] = black;
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (lid < stride)
++            partial[lid] += partial[lid + stride];
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    if (lid == 0 && partial[0])
++        atomic_add(counter, partial[0]);
++}
+Index: FFmpeg/libavfilter/vf_blackdetect_opencl.c
+===================================================================
+--- /dev/null
++++ FFmpeg/libavfilter/vf_blackdetect_opencl.c
+@@ -0,0 +1,406 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * OpenCL video black detector, a hardware-frames port of vf_blackdetect.
++ *
++ * Consumes OpenCL hardware frames (typically mapped zero-copy from a
++ * VAAPI/QSV decoder via hwmap), counts below-threshold luma samples on the
++ * device, and reproduces the software filter's interval state machine, log
++ * format and frame metadata exactly. Frames pass through unchanged.
++ *
++ * The per-pixel comparison is arranged to be bit-identical to the software
++ * filter: the integer threshold is computed with the same expression and
++ * truncation, then normalized against the stored sample range with a
++ * half-step margin, so the device's UNORM float compare counts exactly the
++ * samples the integer compare would. For MSB-packed 10-bit surfaces (P010)
++ * the comparison is against the top 10 bits, matching what the software
++ * path sees after a p010->yuv420p10 conversion.
++ */
++
++#include <float.h>
++
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/timestamp.h"
++#include "avfilter.h"
++#include "filters.h"
++#include "opencl.h"
++#include "opencl_source.h"
++#include "video.h"
++
++typedef struct BlackDetectOpenCLContext {
++    OpenCLFilterContext ocf;
++    int initialized;
++
++    cl_command_queue command_queue;
++    cl_kernel kernel;
++    cl_mem counter;
++
++    double  black_min_duration_time; ///< minimum duration of detected black, in seconds
++    int64_t black_min_duration;      ///< minimum duration of detected black, in timebase units
++    int64_t black_start;             ///< pts start time of the first black picture
++    int64_t black_end;               ///< pts end time of the last black picture
++    int64_t last_picref_pts;         ///< pts of the last input picture
++    int     black_started;
++
++    double picture_black_ratio_th;
++    double pixel_black_th;
++
++    AVRational time_base;
++    enum AVPixelFormat sw_format;
++} BlackDetectOpenCLContext;
++
++#define OFFSET(x) offsetof(BlackDetectOpenCLContext, x)
++#define FLAGS AV_OPT_FLAG_VIDEO_PARAM|AV_OPT_FLAG_FILTERING_PARAM
++
++static const AVOption blackdetect_opencl_options[] = {
++    { "d",                  "set minimum detected black duration in seconds", OFFSET(black_min_duration_time), AV_OPT_TYPE_DOUBLE, {.dbl=2}, 0, DBL_MAX, FLAGS },
++    { "black_min_duration", "set minimum detected black duration in seconds", OFFSET(black_min_duration_time), AV_OPT_TYPE_DOUBLE, {.dbl=2}, 0, DBL_MAX, FLAGS },
++    { "picture_black_ratio_th", "set the picture black ratio threshold", OFFSET(picture_black_ratio_th), AV_OPT_TYPE_DOUBLE, {.dbl=.98}, 0, 1, FLAGS },
++    { "pic_th",                 "set the picture black ratio threshold", OFFSET(picture_black_ratio_th), AV_OPT_TYPE_DOUBLE, {.dbl=.98}, 0, 1, FLAGS },
++    { "pixel_black_th", "set the pixel black threshold", OFFSET(pixel_black_th), AV_OPT_TYPE_DOUBLE, {.dbl=.10}, 0, 1, FLAGS },
++    { "pix_th",         "set the pixel black threshold", OFFSET(pixel_black_th), AV_OPT_TYPE_DOUBLE, {.dbl=.10}, 0, 1, FLAGS },
++    { NULL }
++};
++
++AVFILTER_DEFINE_CLASS(blackdetect_opencl);
++
++/**
++ * Bit depth and MSB padding of the luma plane's stored samples for the
++ * supported software formats. Returns AVERROR(ENOSYS) on anything else;
++ * only plane 0 is ever read, so any 8-bit format with a full-resolution
++ * luma plane works identically.
++ */
++static int luma_layout(enum AVPixelFormat sw_format, int *depth, int *shift)
++{
++    switch (sw_format) {
++    case AV_PIX_FMT_NV12:
++    case AV_PIX_FMT_YUV420P:
++    case AV_PIX_FMT_YUV422P:
++    case AV_PIX_FMT_YUV444P:
++    case AV_PIX_FMT_GRAY8:
++        *depth = 8;
++        *shift = 0;
++        return 0;
++    case AV_PIX_FMT_P010:
++        *depth = 10;
++        *shift = 6;
++        return 0;
++    default:
++        return AVERROR(ENOSYS);
++    }
++}
++
++/**
++ * The normalized threshold for the device compare. th_i replicates the
++ * software filter's integer threshold including its truncating
++ * double-to-unsigned assignment; the stored-space bound then counts
++ * exactly the samples whose significant bits are <= th_i.
++ */
++static float luma_threshold(const BlackDetectOpenCLContext *ctx,
++                            const AVFrame *frame, int depth, int shift)
++{
++    const int max = (1 << depth) - 1;
++    const int factor = (1 << (depth - 8));
++    const int full = frame->color_range == AVCOL_RANGE_JPEG;
++    const unsigned int th_i = full ? ctx->pixel_black_th * max :
++        // luminance_minimum_value + pixel_black_th * luminance_range_size
++        16 * factor + ctx->pixel_black_th * (235 - 16) * factor;
++    const unsigned int stored = shift ? (((th_i + 1) << shift) - 1) : th_i;
++    const float denom = (depth + shift > 8) ? 65535.0f : 255.0f;
++
++    return ((float)stored + 0.5f) / denom;
++}
++
++static int blackdetect_opencl_init_device(AVFilterContext *avctx)
++{
++    BlackDetectOpenCLContext *ctx = avctx->priv;
++    cl_int cle;
++    int err;
++
++    err = ff_opencl_filter_load_program(avctx, &ff_source_blackdetect_cl, 1);
++    if (err < 0)
++        goto fail;
++
++    ctx->command_queue = clCreateCommandQueue(ctx->ocf.hwctx->context,
++                                              ctx->ocf.hwctx->device_id,
++                                              0, &cle);
++    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create OpenCL "
++                     "command queue %d.\n", cle);
++
++    ctx->kernel = clCreateKernel(ctx->ocf.program, "blackdetect", &cle);
++    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create kernel %d.\n", cle);
++
++    ctx->counter = clCreateBuffer(ctx->ocf.hwctx->context, CL_MEM_READ_WRITE,
++                                  sizeof(cl_uint), NULL, &cle);
++    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to create counter buffer %d.\n",
++                     cle);
++
++    ctx->initialized = 1;
++    return 0;
++
++fail:
++    // Null everything released so a later uninit doesn't release the same
++    // handles a second time.
++    if (ctx->command_queue) {
++        clReleaseCommandQueue(ctx->command_queue);
++        ctx->command_queue = NULL;
++    }
++    if (ctx->kernel) {
++        clReleaseKernel(ctx->kernel);
++        ctx->kernel = NULL;
++    }
++    if (ctx->counter) {
++        clReleaseMemObject(ctx->counter);
++        ctx->counter = NULL;
++    }
++    return err;
++}
++
++static int blackdetect_opencl_config_input(AVFilterLink *inlink)
++{
++    AVFilterContext *avctx = inlink->dst;
++    BlackDetectOpenCLContext *ctx = avctx->priv;
++    int err;
++
++    err = ff_opencl_filter_config_input(inlink);
++    if (err < 0)
++        return err;
++
++    ctx->time_base = inlink->time_base;
++    ctx->black_min_duration =
++        ctx->black_min_duration_time / av_q2d(ctx->time_base);
++
++    av_log(ctx, AV_LOG_VERBOSE,
++           "black_min_duration:%s pixel_black_th:%f picture_black_ratio_th:%f\n",
++           av_ts2timestr(ctx->black_min_duration, &ctx->time_base),
++           ctx->pixel_black_th, ctx->picture_black_ratio_th);
++    return 0;
++}
++
++/**
++ * Pass-through: output frames are the unmodified input frames, so the
++ * outlink shares the input's hardware frames context instead of the
++ * default behaviour of allocating a new output pool.
++ */
++static int blackdetect_opencl_config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *avctx = outlink->src;
++    AVFilterLink *inlink = avctx->inputs[0];
++    FilterLink *outl = ff_filter_link(outlink);
++    FilterLink *inl = ff_filter_link(inlink);
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    if (!inl->hw_frames_ctx) {
++        av_log(avctx, AV_LOG_ERROR, "OpenCL filtering requires a "
++               "hardware frames context on the input.\n");
++        return AVERROR(EINVAL);
++    }
++    outl->hw_frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    outlink->w = inlink->w;
++    outlink->h = inlink->h;
++    return 0;
++}
++
++static void check_black_end(AVFilterContext *avctx)
++{
++    BlackDetectOpenCLContext *ctx = avctx->priv;
++
++    if ((ctx->black_end - ctx->black_start) >= ctx->black_min_duration) {
++        av_log(ctx, AV_LOG_INFO,
++               "black_start:%s black_end:%s black_duration:%s\n",
++               av_ts2timestr(ctx->black_start, &ctx->time_base),
++               av_ts2timestr(ctx->black_end,   &ctx->time_base),
++               av_ts2timestr(ctx->black_end - ctx->black_start, &ctx->time_base));
++    }
++}
++
++static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
++{
++    AVFilterContext *avctx = inlink->dst;
++    AVFilterLink *outlink = avctx->outputs[0];
++    BlackDetectOpenCLContext *ctx = avctx->priv;
++    double picture_black_ratio;
++    cl_uint zero = 0, count = 0;
++    cl_float threshold;
++    cl_int width, height, cle;
++    cl_mem src;
++    size_t global_work[2];
++    size_t local_work[2] = { 16, 16 };
++    int err, depth, shift;
++
++    if (!frame->hw_frames_ctx) {
++        err = AVERROR(EINVAL);
++        goto fail;
++    }
++
++    if (!ctx->initialized) {
++        AVHWFramesContext *input_frames_ctx =
++            (AVHWFramesContext*)frame->hw_frames_ctx->data;
++
++        ctx->sw_format = input_frames_ctx->sw_format;
++        if (luma_layout(ctx->sw_format, &depth, &shift) < 0) {
++            av_log(avctx, AV_LOG_ERROR, "unsupported format %s "
++                   "in blackdetect_opencl.\n",
++                   av_get_pix_fmt_name(ctx->sw_format));
++            err = AVERROR(ENOSYS);
++            goto fail;
++        }
++
++        err = blackdetect_opencl_init_device(avctx);
++        if (err < 0)
++            goto fail;
++    }
++
++    err = luma_layout(ctx->sw_format, &depth, &shift);
++    if (err < 0)
++        goto fail;
++    threshold = luma_threshold(ctx, frame, depth, shift);
++
++    src = (cl_mem)frame->data[0];
++    if (!src) {
++        err = AVERROR(EINVAL);
++        goto fail;
++    }
++
++    width  = frame->width;
++    height = frame->height;
++    global_work[0] = FFALIGN(width,  local_work[0]);
++    global_work[1] = FFALIGN(height, local_work[1]);
++
++    CL_SET_KERNEL_ARG(ctx->kernel, 0, cl_mem,   &src);
++    CL_SET_KERNEL_ARG(ctx->kernel, 1, cl_mem,   &ctx->counter);
++    CL_SET_KERNEL_ARG(ctx->kernel, 2, cl_float, &threshold);
++    CL_SET_KERNEL_ARG(ctx->kernel, 3, cl_int,   &width);
++    CL_SET_KERNEL_ARG(ctx->kernel, 4, cl_int,   &height);
++
++    cle = clEnqueueWriteBuffer(ctx->command_queue, ctx->counter, CL_FALSE,
++                               0, sizeof(cl_uint), &zero, 0, NULL, NULL);
++    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to reset counter: %d.\n", cle);
++
++    cle = clEnqueueNDRangeKernel(ctx->command_queue, ctx->kernel, 2, NULL,
++                                 global_work, local_work, 0, NULL, NULL);
++    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to enqueue kernel: %d.\n", cle);
++
++    cle = clEnqueueReadBuffer(ctx->command_queue, ctx->counter, CL_TRUE,
++                              0, sizeof(cl_uint), &count, 0, NULL, NULL);
++    CL_FAIL_ON_ERROR(AVERROR(EIO), "Failed to read counter: %d.\n", cle);
++
++    picture_black_ratio = (double)count / ((double)width * height);
++
++    av_log(avctx, AV_LOG_DEBUG,
++           "picture_black_ratio:%f pts:%s t:%s\n",
++           picture_black_ratio,
++           av_ts2str(frame->pts), av_ts2timestr(frame->pts, &ctx->time_base));
++
++    if (picture_black_ratio >= ctx->picture_black_ratio_th) {
++        if (!ctx->black_started) {
++            /* black starts here */
++            ctx->black_started = 1;
++            ctx->black_start = frame->pts;
++            av_dict_set(&frame->metadata, "lavfi.black_start",
++                av_ts2timestr(ctx->black_start, &ctx->time_base), 0);
++        }
++    } else if (ctx->black_started) {
++        /* black ends here */
++        ctx->black_started = 0;
++        ctx->black_end = frame->pts;
++        check_black_end(avctx);
++        av_dict_set(&frame->metadata, "lavfi.black_end",
++            av_ts2timestr(ctx->black_end, &ctx->time_base), 0);
++    }
++
++    ctx->last_picref_pts = frame->pts;
++    return ff_filter_frame(outlink, frame);
++
++fail:
++    av_frame_free(&frame);
++    return err;
++}
++
++static av_cold void blackdetect_opencl_uninit(AVFilterContext *avctx)
++{
++    BlackDetectOpenCLContext *ctx = avctx->priv;
++    cl_int cle;
++
++    if (ctx->black_started) {
++        // FIXME: black_end should be set to last_picref_pts + last_picref_duration
++        ctx->black_end = ctx->last_picref_pts;
++        check_black_end(avctx);
++    }
++
++    if (ctx->counter) {
++        cle = clReleaseMemObject(ctx->counter);
++        if (cle != CL_SUCCESS)
++            av_log(avctx, AV_LOG_ERROR, "Failed to release "
++                   "counter buffer: %d.\n", cle);
++    }
++
++    if (ctx->kernel) {
++        cle = clReleaseKernel(ctx->kernel);
++        if (cle != CL_SUCCESS)
++            av_log(avctx, AV_LOG_ERROR, "Failed to release "
++                   "kernel: %d.\n", cle);
++    }
++
++    if (ctx->command_queue) {
++        cle = clReleaseCommandQueue(ctx->command_queue);
++        if (cle != CL_SUCCESS)
++            av_log(avctx, AV_LOG_ERROR, "Failed to release "
++                   "command queue: %d.\n", cle);
++    }
++
++    ff_opencl_filter_uninit(avctx);
++}
++
++static const AVFilterPad blackdetect_opencl_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .filter_frame = filter_frame,
++        .config_props = &blackdetect_opencl_config_input,
++    },
++};
++
++static const AVFilterPad blackdetect_opencl_outputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = &blackdetect_opencl_config_output,
++    },
++};
++
++const AVFilter ff_vf_blackdetect_opencl = {
++    .name           = "blackdetect_opencl",
++    .description    = NULL_IF_CONFIG_SMALL("Detect video intervals that are (almost) black."),
++    .priv_size      = sizeof(BlackDetectOpenCLContext),
++    .priv_class     = &blackdetect_opencl_class,
++    .init           = &ff_opencl_filter_init,
++    .uninit         = &blackdetect_opencl_uninit,
++    FILTER_INPUTS(blackdetect_opencl_inputs),
++    FILTER_OUTPUTS(blackdetect_opencl_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_OPENCL),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++    .flags          = AVFILTER_FLAG_HWDEVICE | AVFILTER_FLAG_METADATA_ONLY,
++};
