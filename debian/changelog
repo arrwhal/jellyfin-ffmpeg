@@ -1,3 +1,16 @@
+jellyfin-ffmpeg (7.1.4-3.2) unstable; urgency=medium
+
+  * Add blackdetect_opencl: an OpenCL hardware port of the blackdetect
+    filter. Consumes hardware frames mapped zero-copy from a VAAPI/QSV
+    decoder via hwmap and counts below-threshold luma on the device;
+    results are bit-identical to the software filter.
+  * Add blackdetect_cuda: the CUDA sibling, consuming NVDEC output
+    directly with no frame downloads. Builds under both nvcc and the
+    clang/LLVM PTX path.
+  * Publish Debian trixie packages alongside bookworm.
+
+ -- Samuel Attard <samuel.r.attard@gmail.com>  Fri, 24 Jul 2026 20:20:00 -0700
+
 jellyfin-ffmpeg (7.1.4-3.1) unstable; urgency=medium
 
   * Support -skip_frame nokey in qsv decoders: drop non-key packets before
