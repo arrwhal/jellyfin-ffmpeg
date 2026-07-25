@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 # Fork note: stripped to the artifacts consumed downstream —
-#   - debian bookworm amd64+arm64 debs
+#   - debian bookworm+trixie amd64+arm64 debs
 #   - linux amd64 portable tar.xz  (CI use)
 #   - macOS arm64 portable tar.xz  (development on Apple silicon)
 # The repo.jellyfin.org deploy steps and the maintain_repository job are
@@ -24,7 +24,7 @@ jobs:
     uses: ./.github/workflows/_meta.yaml
     with:
       distro: 'debian'
-      codenames: '["bookworm"]'
+      codenames: '["bookworm", "trixie"]'
       architectures: '["amd64", "arm64"]'
       release: true
 
