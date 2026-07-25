@@ -1,0 +1,573 @@
+Index: FFmpeg/configure
+===================================================================
+--- FFmpeg.orig/configure
++++ FFmpeg/configure
+@@ -3869,6 +3869,8 @@
+ blend_vulkan_filter_deps="vulkan spirv_compiler"
+ boxblur_filter_deps="gpl"
+ blackdetect_opencl_filter_deps="opencl"
++blackdetect_cuda_filter_deps="ffnvcodec"
++blackdetect_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ boxblur_opencl_filter_deps="opencl gpl"
+ bs2b_filter_deps="libbs2b"
+ bwdif_cuda_filter_deps="ffnvcodec"
+Index: FFmpeg/doc/filters.texi
+===================================================================
+--- FFmpeg.orig/doc/filters.texi
++++ FFmpeg/doc/filters.texi
+@@ -8734,6 +8734,30 @@
+ blackdetect=d=2:pix_th=0.00
+ @end example
+ 
++@section blackdetect_cuda
++
++Detect video intervals that are (almost) completely black, running the
++per-pixel analysis on the GPU with CUDA. This is a hardware-frames port of
++the blackdetect filter: options, log output and frame metadata are
++identical, and frames pass through unchanged, so the filter consumes NVDEC
++output directly without downloading frames to system memory.
++
++Supported input surface formats are NV12, P010 and 8-bit planar YUV/gray.
++
++The options are the same as for the blackdetect filter.
++
++@subsection Example
++
++@itemize
++@item
++Detect black intervals in an NVDEC-decoded stream with no frame
++downloads:
++@example
++ffmpeg -hwaccel cuda -hwaccel_output_format cuda -i INPUT \
++    -vf blackdetect_cuda=d=2:pix_th=0.10 -f null -
++@end example
++@end itemize
++
+ @section blackframe
+ 
+ Detect frames that are (almost) completely black. Can be useful to
+Index: FFmpeg/libavfilter/Makefile
+===================================================================
+--- FFmpeg.orig/libavfilter/Makefile
++++ FFmpeg/libavfilter/Makefile
+@@ -207,6 +207,7 @@
+ OBJS-$(CONFIG_BILATERAL_CUDA_FILTER)         += vf_bilateral_cuda.o vf_bilateral_cuda.ptx.o
+ OBJS-$(CONFIG_BITPLANENOISE_FILTER)          += vf_bitplanenoise.o
+ OBJS-$(CONFIG_BLACKDETECT_FILTER)            += vf_blackdetect.o
++OBJS-$(CONFIG_BLACKDETECT_CUDA_FILTER)     += vf_blackdetect_cuda.o vf_blackdetect_cuda.ptx.o
+ OBJS-$(CONFIG_BLACKDETECT_OPENCL_FILTER)   += vf_blackdetect_opencl.o opencl.o \
+                                                 opencl/blackdetect.o
+ OBJS-$(CONFIG_BLACKFRAME_FILTER)             += vf_blackframe.o
+Index: FFmpeg/libavfilter/allfilters.c
+===================================================================
+--- FFmpeg.orig/libavfilter/allfilters.c
++++ FFmpeg/libavfilter/allfilters.c
+@@ -191,6 +191,7 @@
+ extern const AVFilter ff_vf_bilateral_cuda;
+ extern const AVFilter ff_vf_bitplanenoise;
+ extern const AVFilter ff_vf_blackdetect;
++extern const AVFilter ff_vf_blackdetect_cuda;
+ extern const AVFilter ff_vf_blackdetect_opencl;
+ extern const AVFilter ff_vf_blackframe;
+ extern const AVFilter ff_vf_blend;
+Index: FFmpeg/libavfilter/vf_blackdetect_cuda.cu
+===================================================================
+--- /dev/null
++++ FFmpeg/libavfilter/vf_blackdetect_cuda.cu
+@@ -0,0 +1,93 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "cuda/vector_helpers.cuh"
++
++// Counts luma samples at or below the black threshold into a single global
++// counter. Each thread privately accumulates one column over a strip of
++// BLACKDETECT_STRIP rows (consecutive threads read consecutive columns, so
++// loads coalesce) and issues at most one atomic add, keeping global
++// atomics per 4K frame in the low hundreds of thousands. Written without
++// __shared__/__syncthreads so it compiles under both nvcc and the
++// clang/LLVM PTX path (compat/cuda/cuda_runtime.h has no shared-memory
++// support). BLACKDETECT_STRIP must match the launch geometry in
++// vf_blackdetect_cuda.c.
++//
++// The threshold is an integer in the STORED sample space, computed on the
++// host with the same expression (and truncation) as the software
++// blackdetect filter, so the comparisons below are bit-identical to the
++// software path: 8-bit samples compare directly against the 8-bit
++// threshold; MSB-aligned 10-in-16-bit samples (P010) compare against
++// ((th+1)<<6)-1, which selects exactly the samples whose top 10 bits are
++// at or below th.
++
++#define BLACKDETECT_STRIP 64
++
++extern "C" {
++
++__global__ void blackdetect_uchar(const unsigned char *src, int pitch,
++                                  int width, int height,
++                                  unsigned int threshold,
++                                  unsigned int *counter)
++{
++    int x  = blockIdx.x * blockDim.x + threadIdx.x;
++    int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * BLACKDETECT_STRIP;
++    unsigned int acc = 0;
++    const unsigned char *p;
++    int yend;
++
++    if (x >= width || y0 >= height)
++        return;
++
++    yend = min(y0 + BLACKDETECT_STRIP, height);
++    p = src + y0 * pitch + x;
++    for (int y = y0; y < yend; y++) {
++        acc += *p <= threshold;
++        p += pitch;
++    }
++
++    if (acc)
++        atomicAdd(counter, acc);
++}
++
++__global__ void blackdetect_ushort(const unsigned char *src, int pitch,
++                                   int width, int height,
++                                   unsigned int threshold,
++                                   unsigned int *counter)
++{
++    int x  = blockIdx.x * blockDim.x + threadIdx.x;
++    int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * BLACKDETECT_STRIP;
++    unsigned int acc = 0;
++    const unsigned char *p;
++    int yend;
++
++    if (x >= width || y0 >= height)
++        return;
++
++    yend = min(y0 + BLACKDETECT_STRIP, height);
++    p = src + y0 * pitch + x * 2;
++    for (int y = y0; y < yend; y++) {
++        acc += *(const unsigned short *)p <= threshold;
++        p += pitch;
++    }
++
++    if (acc)
++        atomicAdd(counter, acc);
++}
++
++}
+Index: FFmpeg/libavfilter/vf_blackdetect_cuda.c
+===================================================================
+--- /dev/null
++++ FFmpeg/libavfilter/vf_blackdetect_cuda.c
+@@ -0,0 +1,398 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * CUDA video black detector, a hardware-frames port of vf_blackdetect.
++ *
++ * Consumes CUDA hardware frames straight from an NVDEC decoder
++ * (-hwaccel cuda -hwaccel_output_format cuda), counts below-threshold luma
++ * samples on the device, and reproduces the software filter's interval
++ * state machine, log format and frame metadata exactly. Frames pass
++ * through unchanged.
++ *
++ * The per-pixel comparison is bit-identical to the software filter: the
++ * integer threshold is computed with the same expression and truncation,
++ * expressed in the stored sample space (top-10-bits for P010), and
++ * compared as plain integers on the device.
++ */
++
++#include <float.h>
++
++#include "libavutil/cuda_check.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_cuda_internal.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/timestamp.h"
++
++#include "avfilter.h"
++#include "filters.h"
++#include "cuda/load_helper.h"
++#include "video.h"
++
++// Launch geometry: one thread per (column, row-strip). BLACKDETECT_STRIP
++// must match vf_blackdetect_cuda.cu.
++#define BLOCKX 32
++#define BLOCKY 4
++#define BLACKDETECT_STRIP 64
++#define DIV_UP(a, b) (((a) + (b) - 1) / (b))
++
++#define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
++
++typedef struct BlackDetectCUDAContext {
++    const AVClass *class;
++
++    AVCUDADeviceContext *hwctx;
++    CUmodule    cu_module;
++    CUfunction  cu_func_uchar;
++    CUfunction  cu_func_ushort;
++    CUstream    cu_stream;
++    CUdeviceptr counter;
++
++    double  black_min_duration_time; ///< minimum duration of detected black, in seconds
++    int64_t black_min_duration;      ///< minimum duration of detected black, in timebase units
++    int64_t black_start;             ///< pts start time of the first black picture
++    int64_t black_end;               ///< pts end time of the last black picture
++    int64_t last_picref_pts;         ///< pts of the last input picture
++    int     black_started;
++
++    double picture_black_ratio_th;
++    double pixel_black_th;
++
++    AVRational time_base;
++    enum AVPixelFormat sw_format;
++} BlackDetectCUDAContext;
++
++#define OFFSET(x) offsetof(BlackDetectCUDAContext, x)
++#define FLAGS AV_OPT_FLAG_VIDEO_PARAM|AV_OPT_FLAG_FILTERING_PARAM
++
++static const AVOption blackdetect_cuda_options[] = {
++    { "d",                  "set minimum detected black duration in seconds", OFFSET(black_min_duration_time), AV_OPT_TYPE_DOUBLE, {.dbl=2}, 0, DBL_MAX, FLAGS },
++    { "black_min_duration", "set minimum detected black duration in seconds", OFFSET(black_min_duration_time), AV_OPT_TYPE_DOUBLE, {.dbl=2}, 0, DBL_MAX, FLAGS },
++    { "picture_black_ratio_th", "set the picture black ratio threshold", OFFSET(picture_black_ratio_th), AV_OPT_TYPE_DOUBLE, {.dbl=.98}, 0, 1, FLAGS },
++    { "pic_th",                 "set the picture black ratio threshold", OFFSET(picture_black_ratio_th), AV_OPT_TYPE_DOUBLE, {.dbl=.98}, 0, 1, FLAGS },
++    { "pixel_black_th", "set the pixel black threshold", OFFSET(pixel_black_th), AV_OPT_TYPE_DOUBLE, {.dbl=.10}, 0, 1, FLAGS },
++    { "pix_th",         "set the pixel black threshold", OFFSET(pixel_black_th), AV_OPT_TYPE_DOUBLE, {.dbl=.10}, 0, 1, FLAGS },
++    { NULL }
++};
++
++AVFILTER_DEFINE_CLASS(blackdetect_cuda);
++
++/**
++ * Bit depth and MSB padding of the luma plane's stored samples for the
++ * supported software formats. Returns AVERROR(ENOSYS) on anything else;
++ * only plane 0 is ever read, so any 8-bit format with a full-resolution
++ * luma plane works identically.
++ */
++static int luma_layout(enum AVPixelFormat sw_format, int *depth, int *shift)
++{
++    switch (sw_format) {
++    case AV_PIX_FMT_NV12:
++    case AV_PIX_FMT_YUV420P:
++    case AV_PIX_FMT_YUV422P:
++    case AV_PIX_FMT_YUV444P:
++    case AV_PIX_FMT_GRAY8:
++        *depth = 8;
++        *shift = 0;
++        return 0;
++    case AV_PIX_FMT_P010:
++        *depth = 10;
++        *shift = 6;
++        return 0;
++    default:
++        return AVERROR(ENOSYS);
++    }
++}
++
++/**
++ * The integer threshold for the device compare, in the stored sample
++ * space. th_i replicates the software filter's integer threshold
++ * including its truncating double-to-unsigned assignment; for MSB-padded
++ * samples the bound then selects exactly the samples whose significant
++ * bits are <= th_i.
++ */
++static unsigned int luma_threshold(const BlackDetectCUDAContext *s,
++                                   const AVFrame *frame, int depth, int shift)
++{
++    const int max = (1 << depth) - 1;
++    const int factor = (1 << (depth - 8));
++    const int full = frame->color_range == AVCOL_RANGE_JPEG;
++    const unsigned int th_i = full ? s->pixel_black_th * max :
++        // luminance_minimum_value + pixel_black_th * luminance_range_size
++        16 * factor + s->pixel_black_th * (235 - 16) * factor;
++
++    return shift ? (((th_i + 1) << shift) - 1) : th_i;
++}
++
++static int blackdetect_cuda_config_input(AVFilterLink *inlink)
++{
++    AVFilterContext *ctx = inlink->dst;
++    BlackDetectCUDAContext *s = ctx->priv;
++
++    s->time_base = inlink->time_base;
++    s->black_min_duration =
++        s->black_min_duration_time / av_q2d(s->time_base);
++
++    av_log(s, AV_LOG_VERBOSE,
++           "black_min_duration:%s pixel_black_th:%f picture_black_ratio_th:%f\n",
++           av_ts2timestr(s->black_min_duration, &s->time_base),
++           s->pixel_black_th, s->picture_black_ratio_th);
++    return 0;
++}
++
++/**
++ * Pass-through: output frames are the unmodified input frames, so the
++ * outlink shares the input's hardware frames context. The device plumbing
++ * (module load, kernel lookup, counter allocation) also happens here,
++ * once the input link's frames context is known.
++ */
++static int blackdetect_cuda_config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    AVFilterLink *inlink = ctx->inputs[0];
++    FilterLink *outl = ff_filter_link(outlink);
++    FilterLink *inl = ff_filter_link(inlink);
++    BlackDetectCUDAContext *s = ctx->priv;
++    AVHWFramesContext *frames_ctx;
++    CUcontext dummy;
++    int depth, shift, ret;
++
++    extern const unsigned char ff_vf_blackdetect_cuda_ptx_data[];
++    extern const unsigned int ff_vf_blackdetect_cuda_ptx_len;
++
++    if (!inl->hw_frames_ctx) {
++        av_log(ctx, AV_LOG_ERROR, "CUDA filtering requires a "
++               "hardware frames context on the input.\n");
++        return AVERROR(EINVAL);
++    }
++
++    frames_ctx = (AVHWFramesContext*)inl->hw_frames_ctx->data;
++    s->sw_format = frames_ctx->sw_format;
++    if (luma_layout(s->sw_format, &depth, &shift) < 0) {
++        av_log(ctx, AV_LOG_ERROR, "unsupported format %s "
++               "in blackdetect_cuda.\n",
++               av_get_pix_fmt_name(s->sw_format));
++        return AVERROR(ENOSYS);
++    }
++
++    s->hwctx = frames_ctx->device_ctx->hwctx;
++    s->cu_stream = s->hwctx->stream;
++
++    ret = CHECK_CU(s->hwctx->internal->cuda_dl->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++    if (ret < 0)
++        return ret;
++
++    ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
++                              ff_vf_blackdetect_cuda_ptx_data,
++                              ff_vf_blackdetect_cuda_ptx_len);
++    if (ret < 0)
++        goto fail;
++
++    ret = CHECK_CU(s->hwctx->internal->cuda_dl->cuModuleGetFunction(
++        &s->cu_func_uchar, s->cu_module, "blackdetect_uchar"));
++    if (ret < 0)
++        goto fail;
++
++    ret = CHECK_CU(s->hwctx->internal->cuda_dl->cuModuleGetFunction(
++        &s->cu_func_ushort, s->cu_module, "blackdetect_ushort"));
++    if (ret < 0)
++        goto fail;
++
++    ret = CHECK_CU(s->hwctx->internal->cuda_dl->cuMemAlloc(
++        &s->counter, sizeof(unsigned int)));
++    if (ret < 0)
++        goto fail;
++
++fail:
++    CHECK_CU(s->hwctx->internal->cuda_dl->cuCtxPopCurrent(&dummy));
++    if (ret < 0)
++        return ret;
++
++    av_buffer_unref(&outl->hw_frames_ctx);
++    outl->hw_frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
++    if (!outl->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    outlink->w = inlink->w;
++    outlink->h = inlink->h;
++    return 0;
++}
++
++static void check_black_end(AVFilterContext *ctx)
++{
++    BlackDetectCUDAContext *s = ctx->priv;
++
++    if ((s->black_end - s->black_start) >= s->black_min_duration) {
++        av_log(s, AV_LOG_INFO,
++               "black_start:%s black_end:%s black_duration:%s\n",
++               av_ts2timestr(s->black_start, &s->time_base),
++               av_ts2timestr(s->black_end,   &s->time_base),
++               av_ts2timestr(s->black_end - s->black_start, &s->time_base));
++    }
++}
++
++static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
++{
++    AVFilterContext *ctx = inlink->dst;
++    AVFilterLink *outlink = ctx->outputs[0];
++    BlackDetectCUDAContext *s = ctx->priv;
++    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++    CUcontext dummy;
++    CUdeviceptr src;
++    CUfunction func;
++    double picture_black_ratio;
++    unsigned int count = 0, threshold;
++    int width, height, pitch, depth, shift, err;
++
++    if (!frame->hw_frames_ctx || !frame->data[0]) {
++        err = AVERROR(EINVAL);
++        goto fail;
++    }
++
++    err = luma_layout(s->sw_format, &depth, &shift);
++    if (err < 0)
++        goto fail;
++    threshold = luma_threshold(s, frame, depth, shift);
++    func = shift ? s->cu_func_ushort : s->cu_func_uchar;
++
++    src    = (CUdeviceptr)frame->data[0];
++    width  = frame->width;
++    height = frame->height;
++    pitch  = frame->linesize[0];
++
++    err = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++    if (err < 0)
++        goto fail;
++
++    err = CHECK_CU(cu->cuMemsetD8Async(s->counter, 0, sizeof(unsigned int),
++                                       s->cu_stream));
++    if (err < 0)
++        goto fail_ctx;
++
++    {
++        void *args[] = { &src, &pitch, &width, &height, &threshold,
++                         &s->counter };
++        err = CHECK_CU(cu->cuLaunchKernel(func,
++                                          DIV_UP(width, BLOCKX),
++                                          DIV_UP(height, BLOCKY * BLACKDETECT_STRIP), 1,
++                                          BLOCKX, BLOCKY, 1,
++                                          0, s->cu_stream, args, NULL));
++        if (err < 0)
++            goto fail_ctx;
++    }
++
++    err = CHECK_CU(cu->cuMemcpyDtoHAsync(&count, s->counter,
++                                         sizeof(unsigned int), s->cu_stream));
++    if (err < 0)
++        goto fail_ctx;
++
++    err = CHECK_CU(cu->cuStreamSynchronize(s->cu_stream));
++    if (err < 0)
++        goto fail_ctx;
++
++    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++
++    picture_black_ratio = (double)count / ((double)width * height);
++
++    av_log(ctx, AV_LOG_DEBUG,
++           "picture_black_ratio:%f pts:%s t:%s\n",
++           picture_black_ratio,
++           av_ts2str(frame->pts), av_ts2timestr(frame->pts, &s->time_base));
++
++    if (picture_black_ratio >= s->picture_black_ratio_th) {
++        if (!s->black_started) {
++            /* black starts here */
++            s->black_started = 1;
++            s->black_start = frame->pts;
++            av_dict_set(&frame->metadata, "lavfi.black_start",
++                av_ts2timestr(s->black_start, &s->time_base), 0);
++        }
++    } else if (s->black_started) {
++        /* black ends here */
++        s->black_started = 0;
++        s->black_end = frame->pts;
++        check_black_end(ctx);
++        av_dict_set(&frame->metadata, "lavfi.black_end",
++            av_ts2timestr(s->black_end, &s->time_base), 0);
++    }
++
++    s->last_picref_pts = frame->pts;
++    return ff_filter_frame(outlink, frame);
++
++fail_ctx:
++    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++fail:
++    av_frame_free(&frame);
++    return err;
++}
++
++static av_cold void blackdetect_cuda_uninit(AVFilterContext *ctx)
++{
++    BlackDetectCUDAContext *s = ctx->priv;
++
++    if (s->black_started) {
++        // FIXME: black_end should be set to last_picref_pts + last_picref_duration
++        s->black_end = s->last_picref_pts;
++        check_black_end(ctx);
++    }
++
++    if (s->hwctx && s->cu_module) {
++        CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++        CUcontext dummy;
++
++        CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
++        if (s->counter)
++            CHECK_CU(cu->cuMemFree(s->counter));
++        s->counter = 0;
++        CHECK_CU(cu->cuModuleUnload(s->cu_module));
++        s->cu_module = NULL;
++        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
++    }
++}
++
++static const AVFilterPad blackdetect_cuda_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .filter_frame = filter_frame,
++        .config_props = &blackdetect_cuda_config_input,
++    },
++};
++
++static const AVFilterPad blackdetect_cuda_outputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = &blackdetect_cuda_config_output,
++    },
++};
++
++const AVFilter ff_vf_blackdetect_cuda = {
++    .name           = "blackdetect_cuda",
++    .description    = NULL_IF_CONFIG_SMALL("Detect video intervals that are (almost) black."),
++    .priv_size      = sizeof(BlackDetectCUDAContext),
++    .priv_class     = &blackdetect_cuda_class,
++    .uninit         = &blackdetect_cuda_uninit,
++    FILTER_INPUTS(blackdetect_cuda_inputs),
++    FILTER_OUTPUTS(blackdetect_cuda_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++    .flags          = AVFILTER_FLAG_HWDEVICE | AVFILTER_FLAG_METADATA_ONLY,
++};

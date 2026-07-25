@@ -95,3 +95,4 @@
 0095-relax-to-allow-safe-filenames-in-mkv-attachments.patch
 0096-support-skip-frame-nokey-in-qsv-decoders.patch
 0097-add-opencl-blackdetect-filter.patch
+0098-add-cuda-blackdetect-filter.patch
